@@ -20,7 +20,9 @@ async function boot(page) {
         route.fulfill({ contentType: 'application/json', body: JSON.stringify({ success: true, node: null }) }));
 
     await page.goto('/', { waitUntil: 'load' });
-    await page.waitForFunction(() => window.walletManager?.sessionKit, { timeout: 15_000 });
+    await page.waitForFunction(() => !!window.walletManager, { timeout: 15_000 });
+    // The kit is built on first use now, so a test that wants it has to ask.
+    await page.evaluate(() => window.walletManager._ensureSessionKit());
 }
 
 test.describe('the resource provider in the shipped bundle', () => {
@@ -73,7 +75,8 @@ test.describe('the resource provider in the shipped bundle', () => {
         // The submit page keeps its wallet on the app object rather than on
         // window, and builds its own WalletManager — a second construction that
         // would happily miss a plugin the graph page has.
-        await page.waitForFunction(() => window.polarisApp?.walletManager?.sessionKit, { timeout: 15_000 });
+        await page.waitForFunction(() => !!window.polarisApp?.walletManager, { timeout: 15_000 });
+        await page.evaluate(() => window.polarisApp.walletManager._ensureSessionKit());
 
         const ids = await page.evaluate(() =>
             window.polarisApp.walletManager.sessionKit.transactPlugins.map((p) => p.id));

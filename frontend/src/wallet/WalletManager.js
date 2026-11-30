@@ -4,15 +4,16 @@
  * Handles WharfKit SessionKit integration for wallet connection and transaction signing.
  */
 
-import { SessionKit } from '@wharfkit/session';
-import { WebRenderer } from '@wharfkit/web-renderer';
-import { WalletPluginAnchor } from '@wharfkit/wallet-plugin-anchor';
-import { WalletPluginPasskey } from './WalletPluginPasskey.js';
-import { enrolPasskey, passkeysSupported } from './passkey.js';
-import { TransactPluginResourceProvider } from '@wharfkit/transact-plugin-resource-provider';
+// WharfKit is imported dynamically, not here. SessionKit, its web renderer
+// and the wallet plugins come to 934kB raw — 286kB over the wire, which was
+// two thirds of the home page's critical-path JavaScript and sat in front of
+// the graph for every reader, including the ones who never sign anything.
+// See _buildSessionKit, and hasStoredSession for the readers who skip it
+// altogether.
 import { POLARIS_ABI } from '../contracts/polarisAbi.js'; // Local ABI fallback for test/dev only
 import { CHAIN_ID, RPC_URL, CONTRACT_ACCOUNT, USE_LOCAL_ABI, WEBAUTHN_KEYS } from '../config/chain.js';
 import { resolveResourceProvider } from '../config/resourceProvider.js';
+import { hasStoredSession } from './sessionStorage.js';
 
 export class WalletManager {
     constructor(config = {}) {
@@ -39,6 +40,8 @@ export class WalletManager {
         };
 
         this.sessionKit = null;
+        /** The in-flight or finished _buildSessionKit, so it runs once. */
+        this._kitPromise = null;
         this.session = null;
         this.publicKey = null; // Cached public key from blockchain
         this.listeners = {
@@ -46,14 +49,44 @@ export class WalletManager {
             onDisconnect: [],
             onError: []
         };
-
-        this.init();
     }
 
     /**
-     * Initialize SessionKit
+     * Build the SessionKit, once, on the first call that needs it.
+     *
+     * @returns {Promise<Object>} The SessionKit.
      */
-    init() {
+    _ensureSessionKit() {
+        if (!this._kitPromise) this._kitPromise = this._buildSessionKit();
+        return this._kitPromise;
+    }
+
+    /**
+     * Fetch WharfKit and assemble the kit.
+     *
+     * The six imports go out together rather than in sequence: they are
+     * independent, and awaited one after another they would serialise six
+     * round trips in front of the login the user has just asked for.
+     *
+     * @returns {Promise<Object>} The SessionKit.
+     */
+    async _buildSessionKit() {
+        const [
+            { SessionKit },
+            { WebRenderer },
+            { WalletPluginAnchor },
+            { TransactPluginResourceProvider },
+            { WalletPluginPasskey },
+            { passkeysSupported },
+        ] = await Promise.all([
+            import('@wharfkit/session'),
+            import('@wharfkit/web-renderer'),
+            import('@wharfkit/wallet-plugin-anchor'),
+            import('@wharfkit/transact-plugin-resource-provider'),
+            import('./WalletPluginPasskey.js'),
+            import('./passkey.js'),
+        ]);
+
         // Define blockchain chains
         const chains = [{
             id: this.config.chainId,
@@ -117,6 +150,8 @@ export class WalletManager {
                 ? Object.values(this.resourceProvider.endpoints)[0]
                 : 'none'
         });
+
+        return this.sessionKit;
     }
 
     /**
@@ -185,6 +220,7 @@ export class WalletManager {
     async connect() {
         try {
             console.log('Initiating wallet connection...');
+            await this._ensureSessionKit();
             const response = await this.sessionKit.login();
 
             if (response && response.session) {
@@ -233,6 +269,7 @@ export class WalletManager {
     async disconnect() {
         try {
             if (this.session) {
+                await this._ensureSessionKit();
                 await this.sessionKit.logout(this.session);
                 this.session = null;
                 this.publicKey = null;
@@ -250,8 +287,17 @@ export class WalletManager {
      * @returns {Promise<Object|null>} Session information if restored
      */
     async restore() {
+        // Nothing stored means nobody to restore, and asking WharfKit would
+        // mean fetching it to be told so. This is the branch almost every
+        // visit takes.
+        if (!hasStoredSession()) {
+            console.log('No stored session; skipping wallet restore');
+            return null;
+        }
+
         try {
             console.log('Attempting to restore session...');
+            await this._ensureSessionKit();
             const response = await this.sessionKit.restore();
 
             if (response) {
@@ -321,6 +367,8 @@ export class WalletManager {
      *   signatures
      */
     async enrolPasskey(accountName) {
+        const { enrolPasskey: enrol, passkeysSupported } = await import('./passkey.js');
+
         if (!passkeysSupported()) {
             throw new Error('This browser cannot create passkeys');
         }
@@ -328,7 +376,7 @@ export class WalletManager {
             throw new Error('A passkey has to be enrolled against an account name');
         }
 
-        const { publicKey, credentialId } = await enrolPasskey({
+        const { publicKey, credentialId } = await enrol({
             accountName,
             appName: this.config.appName,
         });

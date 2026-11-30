@@ -75,7 +75,9 @@ async function boot(page) {
         route.fulfill({ contentType: 'application/json', body: JSON.stringify({ success: true, node: null }) }));
 
     await page.goto('/', { waitUntil: 'load' });
-    await page.waitForFunction(() => window.walletManager?.sessionKit, { timeout: 15_000 });
+    await page.waitForFunction(() => !!window.walletManager, { timeout: 15_000 });
+    // The kit is built on first use now, so a test that wants it has to ask.
+    await page.evaluate(() => window.walletManager._ensureSessionKit());
 }
 
 const enrol = (page, account) => page.evaluate(
