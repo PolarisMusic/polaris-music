@@ -418,6 +418,33 @@ class APIClient {
     }
 
     /**
+     * A Discogs release or master, fetched by the server.
+     *
+     * This used to be read straight from the page — Discogs answered
+     * `/releases/{id}` to anybody, so there was nothing a server could add.
+     * It now returns 401 without a token, so the import comes through here.
+     *
+     * Returns the release body itself and throws on failure, which is the
+     * contract the browser client had: the import's own try/catch already
+     * turns a thrown message into something the submitter reads.
+     *
+     * @param {'release'|'master'} kind
+     * @param {string|number} id
+     * @returns {Promise<Object>} The release as Discogs returns it.
+     * @throws {Error} With the server's explanation, which names a missing
+     *   token where that is the cause.
+     */
+    async getDiscogsRecord(kind, id) {
+        const response = await fetch(`${API_BASE_URL}/discogs/${kind}/${encodeURIComponent(id)}`);
+        const body = await response.json().catch(() => null);
+
+        if (body?.success && body[kind]) return body[kind];
+
+        throw new Error(body?.message
+            || `Discogs ${kind} lookup failed (${response.status})`);
+    }
+
+    /**
      * Ask what the same recordings are called on other services.
      *
      * By ISRC where a catalogue can be asked that way, and by platform link

@@ -935,3 +935,19 @@ input[type="checkbox"] {
 .wallet-bar__status--disconnected {
     color: #92400e;
 }
+
+/* Attribution required by the Discogs API terms. */
+.site-footer {
+    margin-top: 32px;
+    padding: 18px 0 28px;
+    border-top: 1px solid #e3e3e3;
+}
+
+.site-footer .attribution {
+    margin: 0 auto;
+    max-width: 900px;
+    padding: 0 20px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: #6b6b6b;
+}

@@ -217,4 +217,35 @@ export class DiscogsClient {
             members,
         };
     }
+
+    /**
+     * A release, exactly as Discogs returns it.
+     *
+     * This used to be read straight from the browser, and the route beside
+     * this one said so: nothing about a tracklist needed a server, because
+     * `/releases/{id}` answered anybody. It stopped. The endpoint now returns
+     * 401 to an unauthenticated caller — verified from two unrelated networks
+     * with a well-formed User-Agent — so the import has to come through here,
+     * where the token is.
+     *
+     * Returned unshaped. The form's importer already knows how to read a
+     * Discogs release, and re-describing it here would mean two definitions
+     * of that structure to keep in step.
+     *
+     * @param {string|number} id - A Discogs release id.
+     * @returns {Promise<Object>}
+     */
+    async release(id) {
+        return this._get(`/releases/${encodeURIComponent(id)}`);
+    }
+
+    /**
+     * A master, which is the record rather than one pressing of it.
+     *
+     * @param {string|number} id - A Discogs master id.
+     * @returns {Promise<Object>}
+     */
+    async master(id) {
+        return this._get(`/masters/${encodeURIComponent(id)}`);
+    }
 }
