@@ -1110,8 +1110,8 @@ test.describe('importing from Discogs, end to end', () => {
         const sent = [];
 
         await gotoForm(page);
-        await page.route('https://api.discogs.com/releases/*', (route) =>
-            route.fulfill({ contentType: 'application/json', body: JSON.stringify(release) }));
+        await page.route('**/api/discogs/release/*', (route) =>
+            route.fulfill({ contentType: 'application/json', body: JSON.stringify({ success: true, configured: true, release }) }));
         // The import also asks Discogs for the band's roster, to tell members
         // from session players. Stubbed so these tests do not wait on a real
         // request failing, which fetchDiscogsRoster swallows by design.
@@ -2021,8 +2021,8 @@ test.describe('a barcode that Spotify files under a different record', () => {
         const crossServiceCalls = [];
 
         await gotoForm(page);
-        await page.route('https://api.discogs.com/releases/*', (route) => route.fulfill({
-            contentType: 'application/json', body: JSON.stringify(DISCOGS_RELEASE),
+        await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+            contentType: 'application/json', body: JSON.stringify({ success: true, configured: true, release: DISCOGS_RELEASE }),
         }));
         await page.route('https://api.discogs.com/artists/*', (route) => route.fulfill({
             contentType: 'application/json', body: JSON.stringify({ members: [] }),
@@ -2322,8 +2322,8 @@ test.describe('a record whose line-up changes from track to track', () => {
 
     async function importEnsemble(page, { release = DISCOGS_RELEASE } = {}) {
         await gotoForm(page);
-        await page.route('https://api.discogs.com/releases/*', (route) => route.fulfill({
-            contentType: 'application/json', body: JSON.stringify(release),
+        await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+            contentType: 'application/json', body: JSON.stringify({ success: true, configured: true, release }),
         }));
         // No roster: Discogs knows no members for this act, which is the case
         // where an instrument credit is read as membership.
@@ -2555,8 +2555,8 @@ test.describe('what a name search actually asked Spotify for', () => {
     async function importByName(page, { release = DISCOGS_RELEASE } = {}) {
         const sent = [];
         await gotoForm(page);
-        await page.route('https://api.discogs.com/releases/*', (route) => route.fulfill({
-            contentType: 'application/json', body: JSON.stringify(release),
+        await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+            contentType: 'application/json', body: JSON.stringify({ success: true, configured: true, release }),
         }));
         await page.route('https://api.discogs.com/artists/*', (route) => route.fulfill({
             contentType: 'application/json', body: JSON.stringify({ members: [] }),
@@ -2756,8 +2756,8 @@ test.describe('photos of the people, which only Discogs has', () => {
     async function importWithPhotos(page, { answer = ARTIST } = {}) {
         const asked = [];
         await gotoForm(page);
-        await page.route('https://api.discogs.com/releases/*', (route) => route.fulfill({
-            contentType: 'application/json', body: JSON.stringify(DISCOGS_RELEASE),
+        await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+            contentType: 'application/json', body: JSON.stringify({ success: true, configured: true, release: DISCOGS_RELEASE }),
         }));
         // The browser's own artist call must not be what answers: it cannot
         // carry a token, so it cannot carry pictures.
@@ -2851,22 +2851,26 @@ test.describe('photos of the people, which only Discogs has', () => {
         expect(bundle.groups[0].members[0].name).toBe('Kristen Gundred');
     });
 
-    test('a server that cannot answer falls back to the browser’s own call',
+    test('a server that cannot answer leaves the roster empty, and says so',
         async ({ page }) => {
-            // An import that works slightly worse beats one that fails because
-            // a route was missing. The roster is public, so the direct call
-            // still answers it — just without photographs.
+            // This used to fall back to the browser's own call, on the
+            // reasoning that the roster is public and an import that works
+            // slightly worse beats one that fails. Discogs then stopped
+            // answering unauthenticated reads at all, so the fallback could
+            // only spend a request to arrive at a 401. The import still
+            // succeeds — the roster only decides member-versus-guest, and
+            // instrument credits decide it without one.
             const asked = [];
             await gotoForm(page);
-            await page.route('https://api.discogs.com/releases/*', (route) => route.fulfill({
-                contentType: 'application/json', body: JSON.stringify(DISCOGS_RELEASE),
+            await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+                contentType: 'application/json',
+                body: JSON.stringify({
+                    success: true, configured: true, release: DISCOGS_RELEASE,
+                }),
             }));
-            await page.route('https://api.discogs.com/artists/*', (route) => {
-                asked.push('browser');
-                return route.fulfill({
-                    contentType: 'application/json',
-                    body: JSON.stringify({ members: [{ id: 11, name: 'Kristen Gundred' }] }),
-                });
+            await page.route('https://api.discogs.com/**', (route) => {
+                asked.push(route.request().url());
+                return route.abort();
             });
             await page.route('**/discogs/artist', (route) => route.fulfill({
                 contentType: 'application/json',
@@ -2878,10 +2882,38 @@ test.describe('photos of the people, which only Discogs has', () => {
             await page.click('#fetch-discogs-btn');
             await expect(page.locator('#discogs-status')).toContainText('Successfully imported');
 
-            expect(asked).toContain('browser');
+            expect(asked).toEqual([]);
             const bundle = await page.evaluate(() => window.polarisApp.buildReleaseData());
             expect(bundle.groups[0]).not.toHaveProperty('photo');
         });
+
+    test('nothing in the page ever calls Discogs directly', async ({ page }) => {
+        // The regression that made all of this necessary: the release import
+        // went to api.discogs.com from the browser, which cannot hold a
+        // token. Every test above stubbed that URL, so the whole suite stayed
+        // green while production returned 401. This one fails if any request
+        // leaves the page for Discogs, whatever stubs are in front of it.
+        const direct = [];
+        await gotoForm(page);
+        page.on('request', (r) => {
+            if (r.url().startsWith('https://api.discogs.com')) direct.push(r.url());
+        });
+        await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+            contentType: 'application/json',
+            body: JSON.stringify({ success: true, configured: true, release: DISCOGS_RELEASE }),
+        }));
+        await page.route('**/discogs/artist', (route) => route.fulfill({
+            contentType: 'application/json',
+            body: JSON.stringify({ success: true, configured: true, artist: { members: [] } }),
+        }));
+
+        await page.locator('.discogs-import details').evaluate((el) => { el.open = true; });
+        await page.fill('#discogs-input', 'https://www.discogs.com/release/123123');
+        await page.click('#fetch-discogs-btn');
+        await expect(page.locator('#discogs-status')).toContainText('Successfully imported');
+
+        expect(direct).toEqual([]);
+    });
 });
 
 test.describe('a track is never bound to a stranger’s recording on its title', () => {
@@ -2921,8 +2953,8 @@ test.describe('a track is never bound to a stranger’s recording on its title',
 
     async function importSingle(page, { searchResults = [] } = {}) {
         await gotoForm(page, { searchResults });
-        await page.route('https://api.discogs.com/releases/*', (route) => route.fulfill({
-            contentType: 'application/json', body: JSON.stringify(DISCOGS_RELEASE),
+        await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+            contentType: 'application/json', body: JSON.stringify({ success: true, configured: true, release: DISCOGS_RELEASE }),
         }));
         await page.route('https://api.discogs.com/artists/*', (route) => route.fulfill({
             contentType: 'application/json', body: JSON.stringify({}),
@@ -3020,8 +3052,8 @@ test.describe('a release credited to one act whose tracks name others', () => {
 
     async function importRelease(page, release) {
         await gotoForm(page);
-        await page.route('https://api.discogs.com/releases/*', (route) => route.fulfill({
-            contentType: 'application/json', body: JSON.stringify(release),
+        await page.route('**/api/discogs/release/*', (route) => route.fulfill({
+            contentType: 'application/json', body: JSON.stringify({ success: true, configured: true, release }),
         }));
         await page.route('https://api.discogs.com/artists/*', (route) => route.fulfill({
             contentType: 'application/json', body: JSON.stringify({}),

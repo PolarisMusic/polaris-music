@@ -2070,11 +2070,13 @@ class PolarisApp {
         // membership list in the sense that everyone is on it, which is no use.
         if (mainArtist.id === 194) return null;
 
-        // Through our own server, which is the only way the pictures come
-        // with it: Discogs withholds `images` from an unauthenticated request
-        // and this bundle cannot hold a token. The roster itself is public, so
-        // the direct call below still answers when the route does not — an
-        // import that works slightly worse beats one that fails outright.
+        // Through our own server, which is now the only way at all. The
+        // pictures were always the server's doing — Discogs withholds
+        // `images` from an unauthenticated request and this bundle cannot
+        // hold a token — but the roster used to be readable from the page as
+        // a fallback. Discogs stopped answering unauthenticated reads, so
+        // that fallback could only ever fail, and reporting a plain failure
+        // beats spending a request to arrive at a worse message.
         try {
             const answer = await api.getDiscogsArtist(mainArtist.id);
             if (answer?.success && answer.artist) {
@@ -2092,22 +2094,9 @@ class PolarisApp {
             console.warn('Discogs artist lookup via the server failed:', error.message);
         }
 
-        try {
-            const artist = await discogsClient.fetchArtist(mainArtist.id);
-            const members = Array.isArray(artist?.members) ? artist.members : null;
-            if (members && members.length > 0) {
-                console.log(`Discogs roster for ${mainArtist.name}: ${members.length} members`
-                    + ' (read from the browser, so no photos)');
-                return members;
-            }
-            console.log(`Discogs has no roster for ${mainArtist.name}; ` +
-                        'falling back to instrument credits');
-            return null;
-        } catch (error) {
-            console.warn('Could not fetch Discogs roster, falling back to instrument credits:',
-                         error.message);
-            return null;
-        }
+        console.log(`No Discogs roster for ${mainArtist.name}; `
+            + 'falling back to instrument credits');
+        return null;
     }
 
     /**
@@ -2248,9 +2237,7 @@ class PolarisApp {
             this.showDiscogsStatus(`Fetching ${idInfo.type} ${idInfo.id} from Discogs...`, 'loading');
 
             // Fetch release data (handles both release and master)
-            const releaseData = idInfo.type === 'master'
-                ? await discogsClient.fetchMaster(idInfo.id)
-                : await discogsClient.fetchRelease(idInfo.id);
+            const releaseData = await api.getDiscogsRecord(idInfo.type, idInfo.id);
 
             // Populate form
             await this.populateFormFromDiscogs(releaseData);

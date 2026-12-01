@@ -124,6 +124,11 @@
             <input type="checkbox" id="menu-show-technicians">
             Show technical credits
         </label>
+
+        <!-- Required by the Discogs API terms. This menu only exists below
+             768px, which is exactly where .bottom-bar-attribution hides: one
+             of the two is on screen at every width. -->
+        <p class="top-bar-menu-note attribution">This application uses Discogs’ API but is not affiliated with, sponsored or endorsed by Discogs. ‘Discogs’ is a trademark of Zink Media, LLC.</p>
     </div>
 
     <!-- History Panel (hidden by default) -->
@@ -209,6 +214,11 @@
                     <p class="placeholder">Click on a Group or Person to see details</p>
                 </div>
             </div>
+
+            <!-- Required by the Discogs API terms. Outside #info-scroll so it
+                 is pinned to the foot of the panel rather than arriving at the
+                 end of whichever node is being read. -->
+            <p class="info-attribution attribution">This application uses Discogs’ API but is not affiliated with, sponsored or endorsed by Discogs. ‘Discogs’ is a trademark of Zink Media, LLC.</p>
         </div>
     </div>
 
@@ -227,6 +237,7 @@
         <a href="https://ursapolarisrecords.com/polaris" class="btn-action" target="_blank">Info / Contact</a>
         <a href="https://ursapolarisrecords.com/album-artwork-1" class="btn-action" target="_blank">Merch / Albums</a>
         <button class="btn-action" id="help">Help</button>
+
     </div>
 
     <!-- Loading Overlay -->

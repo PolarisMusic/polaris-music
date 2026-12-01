@@ -1,10 +1,11 @@
 /**
  * Tests for the Discogs artist endpoint.
  *
- * Server-side for one reason only: the token. Discogs serves no `images` to an
- * unauthenticated request and a browser cannot hold a credential, so pictures
- * are out of reach from the page — while everything else about Discogs works
- * fine there, which is why the tracklist import still runs in the browser.
+ * Server-side because a browser cannot hold a credential. That was once only
+ * about pictures — Discogs serves no `images` to an unauthenticated request —
+ * while everything else worked fine from the page. Discogs then began
+ * answering 401 to unauthenticated reads, so the release and master lookups
+ * are here too, and the browser has no Discogs path left at all.
  *
  * The `configured` flag in the answer carries its weight: it is the difference
  * between "Discogs has no picture of this band" and "this server cannot see
@@ -28,6 +29,8 @@ function appWith(overrides = {}) {
     const client = {
         isConfigured: () => true,
         artistWithMembers: async () => ARTIST,
+        release: async () => RELEASE,
+        master: async () => RELEASE,
         ...overrides,
     };
     const app = express();
@@ -35,6 +38,8 @@ function appWith(overrides = {}) {
     app.use('/api/discogs', createDiscogsRoutes({ discogsClient: client, config: { env: 'test' } }));
     return { app, client };
 }
+
+const RELEASE = { id: 249504, title: 'Fire of Unknown Origin', tracklist: [] };
 
 const refusal = (status) => Object.assign(new Error('refused'), { status });
 
@@ -172,5 +177,75 @@ describe('describeFailure', () => {
         ['a temporary DNS failure', new Error('getaddrinfo EAI_AGAIN api.discogs.com')],
     ])('%s reads as unreachable', (_label, error) => {
         expect(describeFailure(error)).toMatchObject({ reason: 'unreachable' });
+    });
+});
+
+describe('GET /api/discogs/release/:id', () => {
+    test('hands back what Discogs said, unshaped', async () => {
+        // The form's importer already knows how to read a Discogs release.
+        // Reshaping it here would mean two definitions of that structure.
+        const { app } = appWith();
+
+        const res = await request(app).get('/api/discogs/release/249504');
+
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual({ success: true, configured: true, release: RELEASE });
+    });
+
+    test('asks the client for the id in the path', async () => {
+        const seen = [];
+        const { app } = appWith({ release: async (id) => { seen.push(id); return RELEASE; } });
+
+        await request(app).get('/api/discogs/release/249504');
+
+        expect(seen).toEqual(['249504']);
+    });
+
+    test('refuses anything that is not a number', async () => {
+        // This value goes into a URL path on an upstream request.
+        const { app } = appWith();
+
+        const res = await request(app).get('/api/discogs/release/..%2fartists%2f7');
+
+        expect(res.status).toBe(400);
+        expect(res.body.reason).toBe('bad_id');
+    });
+
+    test('says a missing token is the cause when Discogs refuses', async () => {
+        // The whole reason this endpoint exists. Without naming the token the
+        // operator sees a 401 and has nothing to act on.
+        const { app } = appWith({ release: async () => { throw refusal(401); } });
+
+        const res = await request(app).get('/api/discogs/release/249504');
+
+        expect(res.body.success).toBe(false);
+        expect(res.body.reason).toBe('refused');
+        expect(res.body.message).toContain('DISCOGS_TOKEN');
+    });
+
+    test('and does not blame the token for a release that is simply gone', async () => {
+        const { app } = appWith({ release: async () => { throw refusal(404); } });
+
+        const res = await request(app).get('/api/discogs/release/249504');
+
+        expect(res.body.reason).toBe('release_not_found');
+        expect(res.body.message).not.toContain('DISCOGS_TOKEN');
+    });
+});
+
+describe('GET /api/discogs/master/:id', () => {
+    test('reads a master, not a release', async () => {
+        // A master is the record; a release is one pressing of it. Sending
+        // one id to the other endpoint returns a different album.
+        const calls = [];
+        const { app } = appWith({
+            master: async (id) => { calls.push(['master', id]); return RELEASE; },
+            release: async (id) => { calls.push(['release', id]); return RELEASE; },
+        });
+
+        const res = await request(app).get('/api/discogs/master/13958');
+
+        expect(calls).toEqual([['master', '13958']]);
+        expect(res.body.master).toEqual(RELEASE);
     });
 });
