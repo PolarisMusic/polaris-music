@@ -161,16 +161,38 @@ Decide this **last**, once the port language and gas profile are known.
 | | For | Against |
 |---|---|---|
 | **Base** | Coinbase-operated; native USDC; the shortest path from "earned" to money in a bank account, which is exactly the secondary goal. Best consumer distribution. | Solidity only |
-| **Arbitrum** | Deepest DeFi liquidity; most mature; **Stylus supports C and C++**, so the existing contract may port rather than be rewritten | Stylus activations are paused by the Security Council on Arbitrum One and Nova per Arbitrum's own docs — start date and current status unconfirmed |
+| **Arbitrum** | Deepest DeFi liquidity; most mature | **Stylus is not an option.** See below. |
 | OP Mainnet, others | — | No distinguishing advantage here |
 
-Current lean: **Base**, on a product argument. Contributors converting tokens
-to money is the goal, and Coinbase's off-ramp is the shortest route there.
+**Decision: Base, in Solidity.** Contributors converting tokens to money is
+the goal, and Coinbase's off-ramp is the shortest route there.
 
-Stylus is the one thing that could flip it. If porting 2,948 lines of C++ to
-Solidity dominates the schedule and the activation pause has lifted, Arbitrum
-could save months. **Verify the pause first** — a paused activation path is
-not a path.
+### Stylus is closed, and the reason is itself an argument
+
+Stylus supports C and C++, which would have meant porting rather than
+rewriting the contract. It is unavailable, and plan for it to stay that way:
+
+- The Arbitrum Security Council **paused new Stylus contract activations on
+  2 October 2026**, after AI-assisted attacks on WASM contracts. Existing
+  activated contracts still run and are still callable; ArbOS 61 renewed
+  every active one on Arbitrum One so none expires before 20 August 2027.
+  Solidity deployment was never affected.
+- Reopening is a governance process, not a switch. A constitutional AIP would
+  create a Stylus Activation Contract letting the Arbitrum Foundation approve
+  contracts that pass a limited security audit, with Trail of Bits named as
+  auditor. As of early December 2026 it was at the Snapshot stage, not
+  on-chain, and the activation terms of use were still unpublished.
+- **Even after it reopens, deploying Stylus stops being permissionless.** It
+  would mean clearing an audit gate and Foundation approval. For a project
+  this size that is a schedule risk with no upper bound.
+
+The cause matters beyond Arbitrum. The pause came from AI-assisted
+bug-finding against a newer execution environment — the concrete version of
+the AI-and-cryptography worry that started this review, pointing the other
+way. The risk that materialised was not broken mathematics; it was
+implementation bugs found faster than they could be patched, in the VM with
+the shortest adversarial history. That is a reason to prefer the boring,
+heavily-attacked EVM over a novel runtime, independent of the pause.
 
 ---
 
@@ -194,7 +216,9 @@ not a path.
 
 ## 7. Sequence
 
-1. Verify the Stylus activation pause. One hour. Determines the port language.
+1. ~~Verify the Stylus activation pause.~~ **Done — paused since 2 October
+   2026, reopening unresolved and permissioned when it comes. The port is
+   Solidity.**
 2. Spike and measure (§4). About a week.
 3. Decide go/no-go on the number.
 4. Pick the L2.
@@ -204,7 +228,7 @@ not a path.
 8. Replace Substreams with EVM log indexing.
 9. Re-point the Fractally oracle.
 
-Steps 1–3 are the only ones worth doing before the number exists.
+Steps 2–3 are the only ones worth doing before the number exists.
 
 ---
 
