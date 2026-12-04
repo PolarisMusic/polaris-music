@@ -1,0 +1,248 @@
+/**
+ * Does the port behave like polaris.music.cpp?
+ *
+ * The gas harness exercises the happy path and found two bugs by accident —
+ * the first submission escrowing nothing, and an author able to claim their
+ * half repeatedly. That is the argument for this file: gas numbers measure a
+ * contract, they do not check it.
+ *
+ * Each test names the behaviour of the original it is holding the port to.
+ */
+import { deploy, encode, hash, ZERO } from './harness.mjs';
+import { bytesToHex } from '@ethereumjs/util';
+
+const WINDOW = 3 * 24 * 60 * 60;
+const AFTER = BigInt(WINDOW + 60);
+const RELEASE = 21;
+const LIKE = 41;
+
+let passed = 0;
+const failures = [];
+
+async function test(name, fn) {
+    try {
+        await fn(await deploy());
+        passed += 1;
+        console.log(`  ok   ${name}`);
+    } catch (error) {
+        failures.push({ name, error });
+        console.log(`  FAIL ${name}\n         ${error.message}`);
+    }
+}
+
+function eq(actual, expected, what) {
+    if (actual !== expected) throw new Error(`${what}: expected ${expected}, got ${actual}`);
+}
+
+const put = (c, who, seed, kind = RELEASE) =>
+    c.must(who, encode('put(bytes32,uint8,bytes32,uint32)', hash(seed), kind, ZERO, WINDOW));
+const vote = (c, who, seed, val, opts) =>
+    c.call(who, encode('vote(bytes32,int8)', hash(seed), val), opts);
+
+/** The escrow a submission is holding, read off the public anchor getter. */
+async function escrowOf(c, seed) {
+    const r = await c.must(c.accounts[0], encode('anchors(bytes32)', hash(seed)));
+    // (author, kind, ts, expiresAt, finalized, parent, escrowed, submissionX, ...)
+    const words = [];
+    for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
+    return words[6];
+}
+
+console.log('\nemission');
+
+await test('the first submission mints nothing, because x starts at 1 and ln(1) is 0', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    eq(await escrowOf(c, 'a'), 0n, 'escrow');
+});
+
+await test('the second mints, and x has advanced', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    eq(await c.read('x()'), 3n, 'x');
+    if (await escrowOf(c, 'b') === 0n) throw new Error('second submission escrowed nothing');
+});
+
+await test('emission matches m*ln(x)/x to the unit', async (c) => {
+    await put(c, c.accounts[0], 'a');          // x: 1 -> 2, mints 0
+    await put(c, c.accounts[0], 'b');          // x: 2 -> 3, mints at x=2
+    // 100_000_000 * ln(2) / 2 = 34657359.02..., and the carry keeps the rest.
+    const expected = BigInt(Math.floor(100_000_000 * Math.log(2) / 2));
+    const actual = await escrowOf(c, 'b');
+    if (actual < expected - 1n || actual > expected + 1n) {
+        throw new Error(`escrow ${actual} is not within 1 of ${expected}`);
+    }
+});
+
+await test('the carry is added back, not merely recorded', async (c) => {
+    // The first version of this test asserted carry() was non-zero, and a
+    // mutant that dropped `raw + carry` passed it — the remainder was still
+    // being written, just never spent. What only the carry can produce is a
+    // submission minting one unit MORE than its own bare floor, which is what
+    // this looks for.
+    let sawRollover = false;
+    for (let i = 1; i <= 40; i++) {
+        const x = i;                       // the x this submission mints at
+        await put(c, c.accounts[0], 's' + i);
+        const minted = await escrowOf(c, 's' + i);
+        // mint is ~1e8 scale, comfortably inside double precision.
+        const bare = BigInt(Math.floor(100_000_000 * Math.log(x) / x));
+        if (minted === bare + 1n) sawRollover = true;
+        if (minted !== bare && minted !== bare + 1n) {
+            throw new Error(`x=${x}: minted ${minted}, expected ${bare} or ${bare + 1n}`);
+        }
+    }
+    if (!sawRollover) {
+        throw new Error('no submission ever minted the carried unit; the remainder is being discarded');
+    }
+});
+
+await test('a like mints nothing and does not advance x', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    const before = await c.read('x()');
+    await put(c, c.accounts[0], 'L', LIKE);
+    eq(await c.read('x()'), before, 'x after a like');
+    eq(await escrowOf(c, 'L'), 0n, 'like escrow');
+});
+
+await test('the same hash cannot be anchored twice', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    const again = await c.call(c.accounts[0], encode('put(bytes32,uint8,bytes32,uint32)', hash('a'), RELEASE, ZERO, WINDOW));
+    eq(again.reason, 'AlreadyAnchored', 'revert');
+});
+
+console.log('\nvoting');
+
+await test('Respect sets the weight, and the cap bounds it', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    await c.must(c.accounts[0], encode('setRespect(address,uint64)', bytesToHex(c.accounts[1].bytes), 999999));
+    await vote(c, c.accounts[1], 'b', 1);
+    // MAX_VOTE_WEIGHT is 1000; 999999 Respect must not buy 999999 weight.
+    const r = await c.must(c.accounts[0], encode('anchors(bytes32)', hash('b')));
+    const words = [];
+    for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
+    eq(words[8], 1000n, 'upWeight');
+});
+
+await test('a voter with no Respect still counts, with weight 1', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    await vote(c, c.accounts[5], 'b', 1);
+    const r = await c.must(c.accounts[0], encode('anchors(bytes32)', hash('b')));
+    const words = [];
+    for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
+    eq(words[8], 1n, 'upWeight');
+});
+
+await test('changing a vote moves the weight instead of adding to it', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    await vote(c, c.accounts[5], 'b', 1);
+    await vote(c, c.accounts[5], 'b', -1);
+    const r = await c.must(c.accounts[0], encode('anchors(bytes32)', hash('b')));
+    const words = [];
+    for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
+    eq(words[8], 0n, 'upWeight after switching away');
+    eq(words[9], 1n, 'downWeight');
+    eq(words[10], 0n, 'upVoters');
+    eq(words[11], 1n, 'downVoters');
+});
+
+await test('a vote outside -1..1 is refused', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    const r = await vote(c, c.accounts[5], 'a', 2);
+    eq(r.reason, 'BadVote', 'revert');
+});
+
+await test('voting on an unknown anchor is refused', async (c) => {
+    const r = await vote(c, c.accounts[5], 'nope', 1);
+    eq(r.reason, 'UnknownAnchor', 'revert');
+});
+
+await test('the window closes on quorum AND time, not time alone', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    // Past the deadline but under quorum: the original keeps this open, so
+    // that a submission nobody reviewed is not rejected on a technicality.
+    const late = await vote(c, c.accounts[5], 'b', 1, { at: AFTER });
+    if (!late.ok) throw new Error(`refused a vote while under quorum: ${late.reason}`);
+    await vote(c, c.accounts[6], 'b', 1, { at: AFTER });
+    await vote(c, c.accounts[7], 'b', 1, { at: AFTER });
+    // Quorum reached and the deadline passed: now it closes.
+    const shut = await vote(c, c.accounts[8], 'b', 1, { at: AFTER });
+    eq(shut.reason, 'WindowClosed', 'revert once quorum and time are both met');
+});
+
+console.log('\nfinalize and claims');
+
+/** A submission with escrow, three up-votes, finalized. */
+async function settled(c, { downVotes = 0 } = {}) {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    for (let i = 5; i < 8; i++) await vote(c, c.accounts[i], 'b', 1);
+    for (let i = 0; i < downVotes; i++) await vote(c, c.accounts[20 + i], 'b', -1);
+    await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: AFTER });
+}
+
+await test('finalize is refused while the window is open', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    const r = await c.call(c.accounts[0], encode('finalize(bytes32)', hash('b')));
+    eq(r.reason, 'WindowOpen', 'revert');
+});
+
+await test('finalize cannot run twice', async (c) => {
+    await settled(c);
+    const again = await c.call(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: AFTER });
+    eq(again.reason, 'AlreadyFinalized', 'revert');
+});
+
+await test('the author can claim their half', async (c) => {
+    await settled(c);
+    const r = await c.call(c.accounts[0], encode('claim(bytes32)', hash('b')));
+    if (!r.ok) throw new Error(`author could not claim: ${r.reason}`);
+});
+
+await test('and cannot claim it twice', async (c) => {
+    // The bug the gas harness walked straight past: the original zeroes
+    // escrowed_amount after pushing, and that zero is the paid marker. Pull
+    // claims need the amount to stay readable, so the marker is its own flag.
+    await settled(c);
+    await c.must(c.accounts[0], encode('claim(bytes32)', hash('b')));
+    const again = await c.call(c.accounts[0], encode('claim(bytes32)', hash('b')));
+    eq(again.reason, 'NothingToClaim', 'second claim');
+});
+
+await test('a winning voter can claim once', async (c) => {
+    await settled(c);
+    await c.must(c.accounts[5], encode('claim(bytes32)', hash('b')));
+    const again = await c.call(c.accounts[5], encode('claim(bytes32)', hash('b')));
+    eq(again.reason, 'NothingToClaim', 'second claim');
+});
+
+await test('a losing voter gets nothing', async (c) => {
+    await settled(c, { downVotes: 1 });
+    const loser = await c.call(c.accounts[20], encode('claim(bytes32)', hash('b')));
+    eq(loser.reason, 'NothingToClaim', 'the down-voter on an accepted submission');
+});
+
+await test('nothing can be claimed before finalize', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    const r = await c.call(c.accounts[0], encode('claim(bytes32)', hash('b')));
+    eq(r.reason, 'WindowOpen', 'revert');
+});
+
+await test('under quorum the submission is rejected, not accepted', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    await vote(c, c.accounts[5], 'b', 1);
+    // One up-vote, nothing else. Past the backstop so finalize can run at all.
+    const backstop = BigInt(WINDOW + 7 * 24 * 60 * 60 + 60);
+    await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: backstop });
+    const author = await c.call(c.accounts[0], encode('claim(bytes32)', hash('b')), { at: backstop });
+    eq(author.reason, 'NothingToClaim', 'author claim on a sub-quorum submission');
+});
+
+console.log(`\n${passed} passed, ${failures.length} failed\n`);
+process.exit(failures.length === 0 ? 0 : 1);
