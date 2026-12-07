@@ -11,7 +11,7 @@ deliberately absent until the measurement says the migration is worth doing.
 ```bash
 npm install
 npm run build    # compile
-npm test         # 20 behavioural tests against the original's semantics
+npm test         # 27 behavioural tests against the original's semantics
 npm run gas      # gas per operation
 ```
 
@@ -28,22 +28,22 @@ all. Nothing in `src/` depends on it.
 
 ## Measured
 
-Cancun, optimizer on (200 runs), `viaIR`. Deployed size 4,689 bytes.
+Cancun, optimizer on (200 runs), `viaIR`. Deployed size 4,551 bytes.
 `intrinsic` is the 21,000 plus calldata that a bare `executionGasUsed` omits.
 
 | operation | execution | total | calldata |
 |---|---|---|---|
-| `put` (release) | 56,341 | **78,349** | 132 B |
-| `put` (like — no row written) | 4,626 | 26,634 | 132 B |
-| `vote` (first on a submission) | 50,695 | 72,399 | 68 B |
-| `vote` (subsequent) | 29,575 | 51,279 | 68 B |
-| `vote` (changing one) | 11,539 | 33,615 | 68 B |
-| `finalize` | 29,295 | 50,871 | 36 B |
-| `claim` (author) | 6,830 | 28,406 | 36 B |
-| `claim` (voter) | 4,359 | 25,935 | 36 B |
-| `stake` (first on a node) | 46,712 | 68,440 | 68 B |
+| `put` (release) | 56,744 | **78,588** | 100 B |
+| `put` (like — no row written) | 4,950 | 26,794 | 100 B |
+| `vote` (first — also opens the window) | 53,651 | 75,355 | 68 B |
+| `vote` (second) | 29,401 | 51,105 | 68 B |
+| `vote` (changing one) | 11,377 | 33,453 | 68 B |
+| `finalize` | 29,360 | 50,936 | 36 B |
+| `claim` (author) | 6,809 | 28,385 | 36 B |
+| `claim` (voter) | 4,338 | 25,914 | 36 B |
+| `stake` (first on a node) | 46,690 | 68,418 | 68 B |
 
-A submitter pays only for their own `put`: **78,349 gas, 132 bytes.**
+A submitter pays only for their own `put`: **78,588 gas, 100 bytes.**
 
 No dollar figure is quoted. On an OP Stack chain the L1 data cost depends on
 compressed size and the live blob base fee, and inventing either produces a
@@ -51,9 +51,14 @@ confident wrong answer. See `docs/19` §5 for how to price these.
 
 ### finalize does not scale with turnout
 
-22 voters: 29,295 execution gas. 3 voters: 29,295. Identical, which is the
+22 voters: 29,360 execution gas. 3 voters: 29,360. Identical, which is the
 point of the divergence below and is checked rather than asserted — both rows
 are in `npm run gas`.
+
+The first vote costs ~2,956 gas more than the second, because it also opens
+the voting window — see `docs/20-vote-window-rules.md`. That is the measured
+price of the window starting when somebody reads a submission rather than
+when it was made.
 
 ## Where this departs from the Antelope contract
 

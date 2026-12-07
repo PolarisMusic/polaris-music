@@ -44,6 +44,7 @@ contract PolarisRegistry {
         address author;
         uint8 kind;
         uint32 ts;
+        /// Zero until the first vote. See `vote` for why the clock starts there.
         uint32 expiresAt;
         bool finalized;
         // slot 2
@@ -79,8 +80,10 @@ contract PolarisRegistry {
 
     /// @dev MIN_QUORUM_VOTERS in the original.
     uint32 public constant MIN_QUORUM_VOTERS = 3;
-    /// @dev FINALIZE_BACKSTOP_SECONDS: the window cannot stay open forever.
-    uint32 public constant FINALIZE_BACKSTOP = 7 days;
+    /// @dev How long the window runs once it opens. The original keys this by
+    ///      event type via `setvwindows`; one value is enough for the four
+    ///      actions ported here.
+    uint32 public voteWindow = 7 days;
     /// @dev multiplier_release = 100_000_000, for CREATE_RELEASE_BUNDLE.
     uint256 public constant MULTIPLIER_RELEASE = 100_000_000;
     /// @dev approved_author_pct = 5000 basis points. The rest goes to voters.
@@ -129,9 +132,8 @@ contract PolarisRegistry {
      * @param hash SHA-256 of the canonical event. Also the CID's digest.
      * @param kind Event type code; only 20-39 mint.
      * @param parent Threading parent, or zero.
-     * @param window Seconds the vote stays open.
      */
-    function put(bytes32 hash, uint8 kind, bytes32 parent, uint32 window) external {
+    function put(bytes32 hash, uint8 kind, bytes32 parent) external {
         if (anchors[hash].author != address(0)) revert AlreadyAnchored();
 
         // A vote, like or comment is recorded in the log and gets no row.
@@ -163,12 +165,40 @@ contract PolarisRegistry {
         a.author = msg.sender;
         a.kind = kind;
         a.ts = uint32(block.timestamp);
-        a.expiresAt = uint32(block.timestamp) + window;
+        // No deadline yet. A submission nobody has looked at is not running
+        // out of time; `vote` starts the clock.
         a.parent = parent;
         a.escrowed = uint128(mint);
         a.submissionX = uint128(submissionX);
 
         emit Anchored(hash, msg.sender, kind, mint);
+    }
+
+    /**
+     * @notice Whether the voting window has shut.
+     *
+     * Two conditions, and both are deliberate:
+     *
+     *   - the clock has run out, where the clock started at the FIRST VOTE
+     *     rather than at submission, so a submission that waits a month for
+     *     its first reader still gets a full window once it has one; and
+     *   - quorum has been reached, so a window cannot close on a submission
+     *     too few people judged.
+     *
+     * There is no backstop. The original had one — seven days past the
+     * deadline and the window shut regardless — and that is what produced the
+     * dead end this replaces: a submission nobody voted on finalized as
+     * *rejected*, and its escrow was then divided among down-voters (none)
+     * and stakers (possibly none), leaving minted tokens in the contract that
+     * no action could ever move.
+     *
+     * The cost of removing it is in the contract's header. Read it before
+     * deploying this.
+     */
+    function windowShut(Anchor storage a) internal view returns (bool) {
+        if (a.expiresAt == 0) return false;
+        if (block.timestamp < a.expiresAt) return false;
+        return uint32(a.upVoters) + uint32(a.downVoters) >= MIN_QUORUM_VOTERS;
     }
 
     /**
@@ -184,10 +214,11 @@ contract PolarisRegistry {
         if (a.author == address(0)) revert UnknownAnchor();
         if (a.finalized) revert AlreadyFinalized();
 
-        uint32 voters = a.upVoters + a.downVoters;
-        bool quorumAndTime = voters >= MIN_QUORUM_VOTERS && block.timestamp >= a.expiresAt;
-        bool pastBackstop = block.timestamp >= uint256(a.expiresAt) + FINALIZE_BACKSTOP;
-        if (quorumAndTime || pastBackstop) revert WindowClosed();
+        if (windowShut(a)) revert WindowClosed();
+
+        // The first vote starts the clock. Checked before the tally below, so
+        // the voter who opens the window is inside it.
+        if (a.expiresAt == 0) a.expiresAt = uint32(block.timestamp) + voteWindow;
 
         uint64 weight = respect[msg.sender];
         if (weight == 0) weight = 1;
@@ -239,16 +270,12 @@ contract PolarisRegistry {
         if (a.author == address(0)) revert UnknownAnchor();
         if (a.finalized) revert AlreadyFinalized();
 
-        uint32 voterCount = a.upVoters + a.downVoters;
-        bool quorumAndTime = voterCount >= MIN_QUORUM_VOTERS && block.timestamp >= a.expiresAt;
-        bool pastBackstop = block.timestamp >= uint256(a.expiresAt) + FINALIZE_BACKSTOP;
-        if (!quorumAndTime && !pastBackstop) revert WindowOpen();
+        if (!windowShut(a)) revert WindowOpen();
 
         uint256 up = a.upWeight;
         uint256 total = up + a.downWeight;
-        bool accepted = voterCount >= MIN_QUORUM_VOTERS
-            && total > 0
-            && up * 10000 >= total * APPROVAL_THRESHOLD_BP;
+        // Quorum is already guaranteed by windowShut; this is the threshold.
+        bool accepted = total > 0 && up * 10000 >= total * APPROVAL_THRESHOLD_BP;
 
         uint256 escrowed = a.escrowed;
         if (escrowed > 0) {

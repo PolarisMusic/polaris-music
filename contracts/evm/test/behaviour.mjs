@@ -11,7 +11,7 @@
 import { deploy, encode, hash, ZERO } from './harness.mjs';
 import { bytesToHex } from '@ethereumjs/util';
 
-const WINDOW = 3 * 24 * 60 * 60;
+const WINDOW = 7 * 24 * 60 * 60;
 const AFTER = BigInt(WINDOW + 60);
 const RELEASE = 21;
 const LIKE = 41;
@@ -35,7 +35,7 @@ function eq(actual, expected, what) {
 }
 
 const put = (c, who, seed, kind = RELEASE) =>
-    c.must(who, encode('put(bytes32,uint8,bytes32,uint32)', hash(seed), kind, ZERO, WINDOW));
+    c.must(who, encode("put(bytes32,uint8,bytes32)", hash(seed), kind, ZERO));
 const vote = (c, who, seed, val, opts) =>
     c.call(who, encode('vote(bytes32,int8)', hash(seed), val), opts);
 
@@ -47,6 +47,12 @@ async function escrowOf(c, seed) {
     for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
     return words[6];
 }
+
+console.log('\nthe window');
+
+await test('the test window matches the contract\u2019s', async (c) => {
+    eq(await c.read('voteWindow()'), BigInt(WINDOW), 'voteWindow');
+});
 
 console.log('\nemission');
 
@@ -106,7 +112,7 @@ await test('a like mints nothing and does not advance x', async (c) => {
 
 await test('the same hash cannot be anchored twice', async (c) => {
     await put(c, c.accounts[0], 'a');
-    const again = await c.call(c.accounts[0], encode('put(bytes32,uint8,bytes32,uint32)', hash('a'), RELEASE, ZERO, WINDOW));
+    const again = await c.call(c.accounts[0], encode("put(bytes32,uint8,bytes32)", hash('a'), RELEASE, ZERO));
     eq(again.reason, 'AlreadyAnchored', 'revert');
 });
 
@@ -159,18 +165,14 @@ await test('voting on an unknown anchor is refused', async (c) => {
     eq(r.reason, 'UnknownAnchor', 'revert');
 });
 
-await test('the window closes on quorum AND time, not time alone', async (c) => {
+await test('the window shuts only when the clock has run AND quorum is met', async (c) => {
+    // The two halves are tested separately below — quorum without the clock,
+    // and the clock without quorum. This is the conjunction: both satisfied.
     await put(c, c.accounts[0], 'a');
     await put(c, c.accounts[0], 'b');
-    // Past the deadline but under quorum: the original keeps this open, so
-    // that a submission nobody reviewed is not rejected on a technicality.
-    const late = await vote(c, c.accounts[5], 'b', 1, { at: AFTER });
-    if (!late.ok) throw new Error(`refused a vote while under quorum: ${late.reason}`);
-    await vote(c, c.accounts[6], 'b', 1, { at: AFTER });
-    await vote(c, c.accounts[7], 'b', 1, { at: AFTER });
-    // Quorum reached and the deadline passed: now it closes.
+    for (let i = 5; i < 8; i++) await vote(c, c.accounts[i], 'b', 1);
     const shut = await vote(c, c.accounts[8], 'b', 1, { at: AFTER });
-    eq(shut.reason, 'WindowClosed', 'revert once quorum and time are both met');
+    eq(shut.reason, 'WindowClosed', 'a vote once both conditions are met');
 });
 
 console.log('\nfinalize and claims');
@@ -233,15 +235,83 @@ await test('nothing can be claimed before finalize', async (c) => {
     eq(r.reason, 'WindowOpen', 'revert');
 });
 
-await test('under quorum the submission is rejected, not accepted', async (c) => {
+await test('a submission under quorum can never be finalized, however long it waits',
+    async (c) => {
+        // The rule that closes the dead end. The old backstop shut the window
+        // seven days past the deadline whatever the turnout, so a submission
+        // nobody judged finalized as rejected and its escrow went to
+        // down-voters (none) and stakers (possibly none) — minted tokens no
+        // action could move.
+        await put(c, c.accounts[0], 'a');
+        await put(c, c.accounts[0], 'b');
+        await vote(c, c.accounts[5], 'b', 1);
+        const muchLater = BigInt(365 * 24 * 60 * 60);
+        const r = await c.call(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: muchLater });
+        eq(r.reason, 'WindowOpen', 'finalize a year on with one vote');
+    });
+
+await test('and a submission nobody voted on has no deadline at all', async (c) => {
     await put(c, c.accounts[0], 'a');
     await put(c, c.accounts[0], 'b');
-    await vote(c, c.accounts[5], 'b', 1);
-    // One up-vote, nothing else. Past the backstop so finalize can run at all.
-    const backstop = BigInt(WINDOW + 7 * 24 * 60 * 60 + 60);
-    await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: backstop });
-    const author = await c.call(c.accounts[0], encode('claim(bytes32)', hash('b')), { at: backstop });
-    eq(author.reason, 'NothingToClaim', 'author claim on a sub-quorum submission');
+    const r = await c.must(c.accounts[0], encode('anchors(bytes32)', hash('b')));
+    const words = [];
+    for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
+    eq(words[3], 0n, 'expiresAt before anyone votes');
+});
+
+await test('the clock starts at the first vote, not at submission', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    // A month passes with nobody looking, then somebody does.
+    const month = BigInt(30 * 24 * 60 * 60);
+    await vote(c, c.accounts[5], 'b', 1, { at: month });
+    const r = await c.must(c.accounts[0], encode('anchors(bytes32)', hash('b')));
+    const words = [];
+    for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
+    eq(words[3], month + BigInt(WINDOW), 'expiresAt measured from the first vote');
+});
+
+await test('a late first vote still gets a full window', async (c) => {
+    // Under the old rule this submission was long past its deadline and the
+    // backstop had already shut it. Here the window has only just opened.
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    const month = BigInt(30 * 24 * 60 * 60);
+    await vote(c, c.accounts[5], 'b', 1, { at: month });
+    const stillOpen = await vote(c, c.accounts[6], 'b', 1, { at: month + 1n });
+    if (!stillOpen.ok) throw new Error(`second vote refused: ${stillOpen.reason}`);
+});
+
+await test('reaching quorum does not shut the window early', async (c) => {
+    // Both conditions, not either. Quorum inside the window keeps it open.
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    for (let i = 5; i < 8; i++) await vote(c, c.accounts[i], 'b', 1);
+    const fourth = await vote(c, c.accounts[8], 'b', 1);
+    if (!fourth.ok) throw new Error(`refused at quorum but inside the window: ${fourth.reason}`);
+    const early = await c.call(c.accounts[0], encode('finalize(bytes32)', hash('b')));
+    eq(early.reason, 'WindowOpen', 'finalize at quorum but inside the window');
+});
+
+await test('it shuts once the window has run AND quorum is met', async (c) => {
+    await settled(c);  // three up-votes, finalized past the window
+    const late = await vote(c, c.accounts[9], 'b', 1, { at: AFTER });
+    eq(late.reason, 'AlreadyFinalized', 'voting after settlement');
+});
+
+await test('escrow is held, not dead-ended, while a submission waits', async (c) => {
+    // The point of the whole change: the tokens stay claimable by whoever
+    // eventually earns them, rather than being divided among nobody.
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    const held = await escrowOf(c, 'b');
+    if (held === 0n) throw new Error('nothing escrowed to hold');
+    const year = BigInt(365 * 24 * 60 * 60);
+    eq(await escrowOf(c, 'b'), held, 'escrow a year later with no votes');
+    // And it is still payable once people turn up.
+    for (let i = 5; i < 8; i++) await vote(c, c.accounts[i], 'b', 1, { at: year });
+    await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: year + BigInt(WINDOW) + 60n });
+    await c.must(c.accounts[0], encode('claim(bytes32)', hash('b')), { at: year + BigInt(WINDOW) + 60n });
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed\n`);

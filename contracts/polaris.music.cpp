@@ -109,9 +109,13 @@ public:
         uint32_t current_time = current_time_point().sec_since_epoch();
         check(ts <= current_time + 300, "Timestamp too far in future (max 5 min)");
 
-        // Calculate voting window based on event type
-        uint32_t vote_window = get_vote_window(type);
-        uint32_t expires_at = current_time + vote_window;
+        // No voting window yet. It opens at the first vote — see vote() and
+        // window_shut(). A submission nobody has read is not running out of
+        // time, and under the old rule it was: the window ran from here, the
+        // backstop shut it thirty days later whatever the turnout, and a
+        // submission nobody judged finalized as REJECTED. Its escrow was then
+        // split between down-voters (none) and stakers (possibly none), which
+        // minted tokens into the contract that no action could ever move.
 
         // Store the anchor on-chain
         uint64_t anchor_id = anchors.available_primary_key();
@@ -180,7 +184,7 @@ public:
                 a.parent = parent;
                 a.ts = ts;
                 a.tags = tags;
-                a.expires_at = expires_at;
+                a.expires_at = 0;   // opened by the first vote
                 a.finalized = false;
                 a.escrowed_amount = mint;
                 a.submission_x = submission_x;
@@ -777,15 +781,16 @@ public:
         auto tally_itr = tallies.find(anchor_itr->id);
         check(tally_itr != tallies.end(), "Vote tally not found for anchor");
 
-        {
-            uint32_t now_seconds = current_time_point().sec_since_epoch();
-            uint32_t voters = tally_itr->up_voter_count + tally_itr->down_voter_count;
+        check(!window_shut(*anchor_itr, *tally_itr), "Voting window has closed");
 
-            bool quorum_and_time = (voters >= MIN_QUORUM_VOTERS)
-                                   && (now_seconds >= anchor_itr->expires_at);
-            bool past_backstop = now_seconds >= (anchor_itr->expires_at + FINALIZE_BACKSTOP_SECONDS);
-
-            check(!quorum_and_time && !past_backstop, "Voting window has closed");
+        // This vote starts the clock, if it is the first. Checked above before
+        // the tally moves, so the voter who opens the window is inside it.
+        // same_payer: expires_at is fixed-width, so the row does not grow.
+        if (anchor_itr->expires_at == 0) {
+            hash_idx.modify(anchor_itr, same_payer, [&](auto& a) {
+                a.expires_at = current_time_point().sec_since_epoch()
+                               + get_vote_window(a.type);
+            });
         }
 
         // Get voter's Respect for weight calculation
@@ -887,17 +892,8 @@ public:
         // Mirrors vote() exactly and deliberately: any gap between the two
         // would leave a submission either unvotable and unfinalizable, or open
         // to votes that arrive after the outcome is settled.
-        {
-            uint32_t now_seconds = current_time_point().sec_since_epoch();
-            uint32_t voters = tally_itr->up_voter_count + tally_itr->down_voter_count;
-
-            bool quorum_and_time = (voters >= MIN_QUORUM_VOTERS)
-                                   && (now_seconds >= anchor_itr->expires_at);
-            bool past_backstop = now_seconds >= (anchor_itr->expires_at + FINALIZE_BACKSTOP_SECONDS);
-
-            check(quorum_and_time || past_backstop,
-                  "Voting window still open (needs quorum, or the backstop to pass)");
-        }
+        check(window_shut(*anchor_itr, *tally_itr),
+              "Voting window still open (needs the window to run AND quorum)");
 
         uint64_t up_votes = tally_itr->up_weight;
         uint64_t down_votes = tally_itr->down_weight;
@@ -1801,22 +1797,40 @@ private:
      */
     static constexpr uint64_t MIN_PENDING_REWARD = 1000;
 
-    /**
-     * How long after expires_at a submission can be finalized without quorum.
+    /*
+     * FINALIZE_BACKSTOP_SECONDS was here, and it is worth knowing why it is
+     * not any more, because it was removed on purpose and it cost something.
      *
-     * The voting window closes on quorum AND time, so a submission nobody got
-     * round to voting on stays open past its deadline rather than being
-     * rejected on a technicality. That alone would strand it: with no quorum
-     * there is no path to finalize(), its escrow is locked permanently, and
-     * reclaim() can never free its rows because reclaim() requires
-     * finalization.
+     * It existed to stop exactly what this contract now allows. Its comment
+     * read: "with no quorum there is no path to finalize(), its escrow is
+     * locked permanently, and reclaim() can never free its rows because
+     * reclaim() requires finalization. This is the escape." Thirty days past
+     * the deadline, finalize() succeeded regardless of turnout and took the
+     * rejected path.
      *
-     * This is the escape. Thirty days after the window closed, finalize()
-     * succeeds regardless of turnout and takes the rejected path — the same
-     * outcome as a failed vote, which is the honest reading of "nobody
-     * reviewed this".
+     * The escape had its own leak, and that is what removed it. A submission
+     * nobody voted on was finalized as REJECTED, and the rejected path splits
+     * escrow between down-voters and stakers. With no down-voters the whole
+     * share returned as remainder, and distribute_to_stakers() returns early
+     * when total_staked is zero — so the tokens stayed in the contract with
+     * no action able to move them. Minted, counted in supply, unspendable.
+     *
+     * So: one leak traded for another, deliberately.
+     *   - Gone: escrow dead-ended on submissions nobody judged.
+     *   - Kept: escrow locked indefinitely on those same submissions, and
+     *     their 896 bytes charged to the RAM sponsorship pool for good.
+     *
+     * The second is the one to watch, because ram_policy's ceiling is "the
+     * only thing standing between this and an unbounded bill" and un-
+     * finalizable rows stop that budget recycling. Once it fills, newcomers
+     * are refused sponsorship — which is the thing this project least wants
+     * to break.
+     *
+     * The change that would end both: make the rejected path not dead-end.
+     * Send escrow with no recipient somewhere with a path out — burnt, or to
+     * a treasury governance can spend — and the backstop becomes safe again.
+     * See docs/20-vote-window-rules.md.
      */
-    static constexpr uint32_t FINALIZE_BACKSTOP_SECONDS = 2592000; // 30 days
 
     // ============ DATA STRUCTURES ============
 
@@ -2439,6 +2453,37 @@ private:
      * appropriate community review time. Values are configurable via
      * setvwindows() action.
      */
+    /**
+     * @brief Whether a submission's voting window has shut.
+     *
+     * Two conditions, and both are required:
+     *
+     *   - the window has run, counted from the FIRST VOTE rather than from
+     *     submission, so a record that waits a month for its first reader
+     *     still gets a full window once it has one; and
+     *   - quorum has been reached, so a window never closes on a submission
+     *     too few people judged.
+     *
+     * There is no backstop. FINALIZE_BACKSTOP_SECONDS used to shut the window
+     * regardless of turnout, and that is what dead-ended escrow: see put().
+     *
+     * The cost of removing it: a submission that never reaches quorum can
+     * never be finalized, so reclaim() — which requires finalization — can
+     * never free its rows. Those 896 bytes stay charged to the sponsorship
+     * pool for good. ram_policy's ceiling is described as the only thing
+     * standing between this and an unbounded bill, and this change stops that
+     * budget recycling. Watch rows_outstanding.
+     *
+     * @param a - The anchor.
+     * @param t - Its tally.
+     * @return Whether voting is over.
+     */
+    bool window_shut(const anchor& a, const vote_tally& t) const {
+        if (a.expires_at == 0) return false;   // nobody has voted yet
+        if (current_time_point().sec_since_epoch() < a.expires_at) return false;
+        return (t.up_voter_count + t.down_voter_count) >= MIN_QUORUM_VOTERS;
+    }
+
     uint32_t get_vote_window(uint8_t type) const {
         auto g = get_globals();
 
