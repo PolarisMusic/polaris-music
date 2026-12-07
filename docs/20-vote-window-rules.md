@@ -51,14 +51,21 @@ been traded for another, knowingly:
 | Escrow on an unjudged submission | dead-ended: divided among nobody | locked, but still payable later |
 | Its 896 bytes of rows | reclaimable after the backstop | **pinned for good** |
 
-The second is the one to watch. `reclaim()` requires finalization, so rows on
-a submission that never reaches quorum can never be freed. `ram_policy`'s
-ceiling is described in the contract as *"the only thing standing between this
-and an unbounded bill"*, and this change stops that budget recycling.
+`reclaim()` requires finalization, so rows on a submission that never reaches
+quorum cannot be freed *until it reaches quorum*. That is a backlog, not a
+trap: anyone wanting the rows back votes on the submission, and once three
+voters and the window have passed it resolves either way and `reclaim()`
+works. Curation clearing its own queue is the system working.
 
-**When the ceiling fills, newcomers are refused sponsorship** — and
-"usable without users paying" is the thing this project least wants to break.
-Watch `rows_outstanding`.
+The residual risk is narrower, and it is asymmetric cost. Creating a
+submission is sponsored; clearing an unwanted one takes three people and a
+window. An adversary can therefore pin rows faster than curators free them.
+Two things bound it: `rows_per_account` caps how much any one account can
+hold open (30 rows by default, about ten submissions in flight), so the
+attack needs many accounts, and Antelope accounts are not free to create.
+
+So: worth watching `rows_outstanding`, not worth redesigning around. An
+earlier draft of this file called it an unbounded bill. That was wrong.
 
 ### A second leak this does not fix
 
@@ -82,6 +89,22 @@ governance can spend. Then:
 That is the version worth having. These rules are the half of it that can be
 done without deciding where unclaimed emission should go — which is a policy
 question, not a code one.
+
+## 4a. Two port bugs this surfaced
+
+Asking whether quorum required an upvote turned out to be the wrong question —
+it does not; quorum counts `up_voter_count + down_voter_count`, so three
+down-votes satisfy it and reject. But checking produced two genuine defects in
+the Solidity port, which had claimed to be faithful and was not:
+
+| | `polaris.music.cpp` | port, before |
+|---|---|---|
+| `approval_threshold_bp` | **9000** — a 90% bar, set in `init`, `setparams` bounded to 5000..9500 | 5000 |
+| `max_vote_weight` | **100** | 1000 |
+
+The threshold is the serious one: at 5000 a three-to-one majority passed, and
+at 9000 it is rejected, because the bar is not a simple majority. A test
+asserting that now exists, and the old value fails it.
 
 ## 5. State of the two implementations
 

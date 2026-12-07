@@ -88,10 +88,12 @@ contract PolarisRegistry {
     uint256 public constant MULTIPLIER_RELEASE = 100_000_000;
     /// @dev approved_author_pct = 5000 basis points. The rest goes to voters.
     uint256 public constant APPROVED_AUTHOR_BP = 5000;
-    /// @dev approval_threshold_bp in the original's globals.
-    uint256 public constant APPROVAL_THRESHOLD_BP = 5000;
-    /// @dev max_vote_weight: Respect is capped so one whale is not the vote.
-    uint64 public constant MAX_VOTE_WEIGHT = 1000;
+    /// @dev approval_threshold_bp. 90%, not a simple majority — the original
+    ///      sets this in `init` and bounds `setparams` to 5000..9500.
+    uint256 public constant APPROVAL_THRESHOLD_BP = 9000;
+    /// @dev max_vote_weight: Respect is capped so one high-Respect account
+    ///      cannot carry a vote alone.
+    uint64 public constant MAX_VOTE_WEIGHT = 100;
     /// @dev Content event types mint; 40-42 (vote, like, comment) do not.
     uint8 public constant MIN_CONTENT_TYPE = 20;
     uint8 public constant MAX_CONTENT_TYPE = 39;

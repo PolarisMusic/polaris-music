@@ -1820,11 +1820,12 @@ private:
      *   - Kept: escrow locked indefinitely on those same submissions, and
      *     their 896 bytes charged to the RAM sponsorship pool for good.
      *
-     * The second is the one to watch, because ram_policy's ceiling is "the
-     * only thing standing between this and an unbounded bill" and un-
-     * finalizable rows stop that budget recycling. Once it fills, newcomers
-     * are refused sponsorship — which is the thing this project least wants
-     * to break.
+     * The second is a backlog rather than a trap: anyone who wants those
+     * rows back votes on the submission, and once three voters and the
+     * window have passed it resolves either way and reclaim() works. What
+     * remains is an asymmetry — creating a submission is sponsored, clearing
+     * an unwanted one takes three people — bounded by rows_per_account and
+     * by accounts not being free to create. Watch rows_outstanding.
      *
      * The change that would end both: make the rejected path not dead-end.
      * Send escrow with no recipient somewhere with a path out — burnt, or to
@@ -2467,12 +2468,17 @@ private:
      * There is no backstop. FINALIZE_BACKSTOP_SECONDS used to shut the window
      * regardless of turnout, and that is what dead-ended escrow: see put().
      *
-     * The cost of removing it: a submission that never reaches quorum can
-     * never be finalized, so reclaim() — which requires finalization — can
-     * never free its rows. Those 896 bytes stay charged to the sponsorship
-     * pool for good. ram_policy's ceiling is described as the only thing
-     * standing between this and an unbounded bill, and this change stops that
-     * budget recycling. Watch rows_outstanding.
+     * The cost of removing it: a submission that never reaches quorum cannot
+     * be finalized, so reclaim() — which requires finalization — cannot free
+     * its rows until it does. That is a backlog, not a trap. Anyone wanting
+     * those 896 bytes back votes on the submission; three voters and a window
+     * later it resolves either way and reclaim() works.
+     *
+     * What remains is an asymmetry worth watching: creating a submission is
+     * sponsored, clearing an unwanted one takes three people. rows_per_account
+     * bounds how much one account can hold open, and accounts are not free to
+     * create, so it is a queue to keep an eye on rather than a hole. Watch
+     * rows_outstanding.
      *
      * @param a - The anchor.
      * @param t - Its tally.

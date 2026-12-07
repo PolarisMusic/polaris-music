@@ -123,11 +123,11 @@ await test('Respect sets the weight, and the cap bounds it', async (c) => {
     await put(c, c.accounts[0], 'b');
     await c.must(c.accounts[0], encode('setRespect(address,uint64)', bytesToHex(c.accounts[1].bytes), 999999));
     await vote(c, c.accounts[1], 'b', 1);
-    // MAX_VOTE_WEIGHT is 1000; 999999 Respect must not buy 999999 weight.
+    // MAX_VOTE_WEIGHT is 100; 999999 Respect must not buy 999999 weight.
     const r = await c.must(c.accounts[0], encode('anchors(bytes32)', hash('b')));
     const words = [];
     for (let i = 0; i < r.returned.length; i += 32) words.push(BigInt(bytesToHex(r.returned.slice(i, i + 32))));
-    eq(words[8], 1000n, 'upWeight');
+    eq(words[8], 100n, 'upWeight');
 });
 
 await test('a voter with no Respect still counts, with weight 1', async (c) => {
@@ -178,11 +178,11 @@ await test('the window shuts only when the clock has run AND quorum is met', asy
 console.log('\nfinalize and claims');
 
 /** A submission with escrow, three up-votes, finalized. */
-async function settled(c, { downVotes = 0 } = {}) {
+async function settled(c, { upVotes = 3, downVotes = 0 } = {}) {
     await put(c, c.accounts[0], 'a');
     await put(c, c.accounts[0], 'b');
-    for (let i = 5; i < 8; i++) await vote(c, c.accounts[i], 'b', 1);
-    for (let i = 0; i < downVotes; i++) await vote(c, c.accounts[20 + i], 'b', -1);
+    for (let i = 0; i < upVotes; i++) await vote(c, c.accounts[5 + i], 'b', 1);
+    for (let i = 0; i < downVotes; i++) await vote(c, c.accounts[30 + i], 'b', -1);
     await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: AFTER });
 }
 
@@ -223,9 +223,22 @@ await test('a winning voter can claim once', async (c) => {
 });
 
 await test('a losing voter gets nothing', async (c) => {
-    await settled(c, { downVotes: 1 });
-    const loser = await c.call(c.accounts[20], encode('claim(bytes32)', hash('b')));
+    // Nine up to one down is exactly 90%, which clears the bar. Three to one
+    // is 75% and would be REJECTED — the threshold is not a simple majority.
+    await settled(c, { upVotes: 9, downVotes: 1 });
+    const loser = await c.call(c.accounts[30], encode('claim(bytes32)', hash('b')));
     eq(loser.reason, 'NothingToClaim', 'the down-voter on an accepted submission');
+});
+
+await test('a three-to-one majority is rejected, because the bar is 90% not 50%', async (c) => {
+    // The bug this replaced: the port had the threshold at 5000, so this
+    // passed as accepted. The original sets 9000 in init and bounds
+    // setparams to 5000..9500.
+    await settled(c, { upVotes: 3, downVotes: 1 });
+    const author = await c.call(c.accounts[0], encode('claim(bytes32)', hash('b')));
+    eq(author.reason, 'NothingToClaim', 'author claim at 75% approval');
+    // And the down-voter, who was right, can claim.
+    await c.must(c.accounts[30], encode('claim(bytes32)', hash('b')));
 });
 
 await test('nothing can be claimed before finalize', async (c) => {
