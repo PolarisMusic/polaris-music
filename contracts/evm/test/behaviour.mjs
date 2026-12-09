@@ -327,5 +327,82 @@ await test('escrow is held, not dead-ended, while a submission waits', async (c)
     await c.must(c.accounts[0], encode('claim(bytes32)', hash('b')), { at: year + BigInt(WINDOW) + 60n });
 });
 
+await test('a first-time staker does not inherit rewards paid before they arrived',
+    async (c) => {
+        // _settleStaker leaves without checkpointing an account with no
+        // stake, so `stake` has to set it. Without that a newcomer starts
+        // from zero and claims the whole accumulator.
+        await put(c, c.accounts[0], 'a');
+        await put(c, c.accounts[0], 'b');
+        await c.must(c.accounts[9], encode('stake(bytes32,uint256)', hash('n1'), 1000));
+        for (let i = 0; i < 3; i++) await vote(c, c.accounts[30 + i], 'b', -1);
+        await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: AFTER });
+
+        // Everything above accrued to accounts[9]. accounts[10] arrives now.
+        await c.must(c.accounts[10], encode('stake(bytes32,uint256)', hash('n1'), 1000), { at: AFTER });
+        const latecomer = await c.call(c.accounts[10], encode('claim(bytes32)', hash('b')), { at: AFTER });
+        eq(latecomer.reason, 'NothingToClaim', 'a staker who arrived after the reward');
+    });
+
+console.log('\nescrow with no recipient');
+
+await test('a rejected submission with no stakers banks the stakers\u2019 half', async (c) => {
+    // The leak this closes. distribute_to_stakers returned early when
+    // nothing was staked, and half a rejected submission's escrow stayed in
+    // the contract with nothing recording that it had.
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    const escrow = await escrowOf(c, 'b');
+    for (let i = 0; i < 3; i++) await vote(c, c.accounts[30 + i], 'b', -1);
+    await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: AFTER });
+
+    const banked = await c.read('treasury()');
+    const stakersHalf = escrow - (escrow * 5000n) / 10000n;
+    if (banked < stakersHalf) {
+        throw new Error(`treasury ${banked} is less than the stakers' unclaimed ${stakersHalf}`);
+    }
+});
+
+await test('and when somebody IS staked, they get it instead', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    await c.must(c.accounts[9], encode('stake(bytes32,uint256)', hash('n1'), 1000));
+    for (let i = 0; i < 3; i++) await vote(c, c.accounts[30 + i], 'b', -1);
+    await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: AFTER });
+
+    const escrow = await escrowOf(c, 'b');
+    const banked = await c.read('treasury()');
+    // Only rounding dust should be banked, not the stakers' half.
+    if (banked >= escrow / 4n) {
+        throw new Error(`treasury ${banked} looks like the stakers' share, not dust`);
+    }
+    await c.must(c.accounts[9], encode('claim(bytes32)', hash('b')), { at: AFTER });
+});
+
+await test('the banked total is spendable, and only that much', async (c) => {
+    await put(c, c.accounts[0], 'a');
+    await put(c, c.accounts[0], 'b');
+    for (let i = 0; i < 3; i++) await vote(c, c.accounts[30 + i], 'b', -1);
+    await c.must(c.accounts[0], encode('finalize(bytes32)', hash('b')), { at: AFTER });
+
+    const banked = await c.read('treasury()');
+    if (banked === 0n) throw new Error('nothing banked to spend');
+    // One more than it holds is refused: the guard that stops this reaching
+    // escrow owed to submissions that have not finalized.
+    const tooMuch = await c.call(c.accounts[0], encode('spendTreasury(uint256)', banked + 1n));
+    if (tooMuch.ok) throw new Error('spent more than was banked');
+    await c.must(c.accounts[0], encode('spendTreasury(uint256)', banked));
+    eq(await c.read('treasury()'), 0n, 'treasury after spending it');
+});
+
+await test('nothing but dust is banked when every share has a recipient', async (c) => {
+    await settled(c, { upVotes: 3 });
+    const escrow = await escrowOf(c, 'b');
+    const banked = await c.read('treasury()');
+    if (banked > escrow / 100n) {
+        throw new Error(`treasury ${banked} is more than dust against escrow ${escrow}`);
+    }
+});
+
 console.log(`\n${passed} passed, ${failures.length} failed\n`);
 process.exit(failures.length === 0 ? 0 : 1);

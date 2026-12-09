@@ -74,21 +74,46 @@ strands `rejected_stakers_pct` — half, by default — in the contract.
 `distribute_to_stakers()` returns early and the tokens stop there. The new
 rules do not touch this path.
 
-## 4. The change that would end both
+## 4. Escrow with no recipient — done
 
-Make the rejected path not dead-end: escrow with no recipient goes somewhere
-with a path out — burnt, which reduces supply honestly, or to a treasury
-governance can spend. Then:
+Implemented. Escrow that is distributed to nobody is credited to the contract
+account, which is where it already sat: `put()` mints escrow to `get_self()`,
+so nothing is transferred. What changed is that it is now *counted*.
 
-- the rejected-with-no-recipients leak closes, including the §3.1 one the new
-  rules leave open;
-- the backstop becomes safe to restore, which un-pins the RAM;
-- and submissions still cannot be rejected on a technicality, because the
-  backstop only ever fires long after the window.
+That distinction is the whole fix. The tokens were never lost. They were
+indistinguishable from active escrow and from `pending_reward` obligations,
+so the contract's balance could not be decomposed and nobody could say
+whether it added up — in a registry whose claim is that it does.
 
-That is the version worth having. These rules are the half of it that can be
-done without deciding where unclaimed emission should go — which is a policy
-question, not a code one.
+**`g.treasury`** holds the running total, and **`spendtreas(to, quantity,
+memo)`** is the way out, bounded by that counter so it can never reach escrow
+owed to submissions still open. Without the action the counter would be an
+audit of a dead end rather than a fix for one.
+
+Three paths credit it, all inside `distribute_to_stakers`, which now reports
+what it could not place instead of returning in silence:
+
+| path | before |
+|---|---|
+| nothing staked at all | whole share dropped |
+| a node whose share rounds to zero | that node's dust dropped |
+| a staker share below `MIN_PENDING_REWARD` | dropped rather than open a row |
+
+The first is the one that mattered: `rejected_stakers_pct` is 5000, so half
+of every rejected submission's escrow vanished from the accounts whenever
+nobody was staked.
+
+The approved path needed nothing — its voter remainder already falls through
+to the author.
+
+### The backstop stays removed
+
+Restoring it is now *safe* — a submission nobody judged would reject, and its
+escrow would land in the treasury rather than nowhere. It has not been
+restored, because §3 established that the RAM it would recover is a backlog
+rather than a leak, and reinstating it would undo the rule change in §1 for a
+problem that turned out not to be one. Revisit if `rows_outstanding` says
+otherwise.
 
 ## 4a. Two port bugs this surfaced
 

@@ -702,6 +702,56 @@ public:
      * Halts put, vote, stake, and finalize actions during security incident.
      * Only contract authority can pause/unpause.
      */
+    /**
+     * @brief Spend escrow that was distributed to nobody.
+     *
+     * The counter without this action would be an audit of a dead end rather
+     * than a fix for one. g.treasury accumulates the shares of rejected
+     * submissions that had no recipient — most often the stakers' half when
+     * nothing is staked — and this is the only way out.
+     *
+     * The tokens are already here: put() minted the escrow to get_self(), so
+     * this transfers from the contract's own balance and reduces the counter
+     * by the same amount. The two stay in step, which is the point: the
+     * contract's balance decomposes into active escrow, pending_reward
+     * obligations, and this.
+     *
+     * Authorized by the contract account, which is the account the tokens
+     * belong to. Where a council is configured it can be given the
+     * permission; that is a permissions decision, not a contract one.
+     *
+     * @param to - Recipient.
+     * @param quantity - How much, in the configured symbol.
+     * @param memo - Written to the transfer, and the only record of why.
+     */
+    ACTION spendtreas(name to, asset quantity, std::string memo) {
+        require_auth(get_self());
+
+        auto g = get_globals();
+        check(!g.paused, "Contract is paused");
+        check(is_account(to), "Recipient account does not exist");
+        check(quantity.symbol == g.token_symbol, "Invalid token symbol");
+        check(quantity.amount > 0, "Quantity must be positive");
+        // The guard that keeps the counter honest. Without it this action
+        // could spend active escrow — tokens owed to submissions that have
+        // not finalized yet — and the balance would stop decomposing.
+        //
+        // Load-bearing here in a way it is not in the Solidity port. There,
+        // `treasury -= amount` reverts of its own accord on underflow, so
+        // the bound is enforced twice; uint64_t wraps silently, so removing
+        // this check would turn an overspend into a treasury of roughly
+        // 1.8e19 and hand away every token the contract holds.
+        check(static_cast<uint64_t>(quantity.amount) <= g.treasury,
+              "Amount exceeds unclaimed treasury");
+        check(memo.size() <= 256, "Memo too long (max 256 chars)");
+
+        globals_singleton globals(get_self(), get_self().value);
+        g.treasury -= quantity.amount;
+        globals.set(g, get_self());
+
+        transfer_tokens(get_self(), to, quantity, memo);
+    }
+
     ACTION pause() {
         require_auth(get_self());
 
@@ -2085,6 +2135,23 @@ private:
         uint64_t    rejected_voters_pct = 5000;    // 50% to no-voters if rejected (equal distribution)
         uint64_t    rejected_stakers_pct = 5000;   // 50% to stakers if rejected
 
+        /**
+         * Escrow that was distributed to nobody, and now belongs to the
+         * contract to spend.
+         *
+         * The tokens never move: put() mints escrow to get_self() and this
+         * counts the part of that balance no account can claim. Before this
+         * existed those tokens were still here — they were simply
+         * indistinguishable from active escrow and from pending_reward
+         * obligations, so the contract's balance could not be decomposed and
+         * nobody could tell whether it added up. That is the leak: not lost
+         * tokens, unaccountable ones.
+         *
+         * Credited by distribute_rewards_rejected when a share has no
+         * recipient, and spent by spendtreas.
+         */
+        uint64_t    treasury = 0;
+
         EOSLIB_SERIALIZE(global_state, (x)(carry)(round)(fractally_oracle)(token_contract)(token_symbol)(council_account)
                         (approval_threshold_bp)(max_vote_weight)(attestor_respect_threshold)
                         (paused)
@@ -2093,7 +2160,8 @@ private:
                         (multiplier_release)(multiplier_mint)(multiplier_resolve)
                         (multiplier_add_claim)(multiplier_edit_claim)(multiplier_merge)
                         (approved_author_pct)(approved_voters_pct)(approved_stakers_pct)
-                        (rejected_voters_pct)(rejected_stakers_pct))
+                        (rejected_voters_pct)(rejected_stakers_pct)
+                        (treasury))
     };
 
     /**
@@ -2709,9 +2777,23 @@ private:
             remainder = distribute_to_voters(tx_hash, voters_share, false);
         }
 
-        // Distribute to stakers (including any voter rounding remainder)
+        // Distribute to stakers (including any voter rounding remainder).
+        //
+        // Whatever has no recipient becomes the contract's. It is already in
+        // the contract's balance — put() minted the escrow to get_self() —
+        // so nothing is transferred here; the counter is what turns an
+        // unaccountable part of that balance into a spendable one. Without
+        // it a rejected submission with no stakers left half its escrow
+        // sitting here with nothing recording that it had, and spendtreas
+        // with no way to know how much it was allowed to move.
         if (stakers_share + remainder > 0) {
-            distribute_to_stakers(stakers_share + remainder);
+            uint64_t unclaimed = distribute_to_stakers(stakers_share + remainder);
+            if (unclaimed > 0) {
+                globals_singleton globals(get_self(), get_self().value);
+                auto gs = get_globals();
+                gs.treasury += unclaimed;
+                globals.set(gs, get_self());
+            }
         }
     }
 
@@ -2798,8 +2880,8 @@ private:
      * - Claiming is on-demand (doesn't require iterating all stakers)
      * - No CPU limit issues (each finalize() only processes relevant stakers)
      */
-    void distribute_to_stakers(uint64_t total_amount) {
-        if(total_amount == 0) return;
+    uint64_t distribute_to_stakers(uint64_t total_amount) {
+        if(total_amount == 0) return 0;
 
         auto g = get_globals();
         nodeagg_table aggregates(get_self(), get_self().value);
@@ -2810,7 +2892,16 @@ private:
             total_staked += itr->total.amount;
         }
 
-        if(total_staked == 0) return;
+        // Nobody has staked anything. This used to return and leave the
+        // tokens in the contract's balance unrecorded; now the caller is told
+        // so it can credit them to the treasury.
+        if(total_staked == 0) return total_amount;
+
+        // What this function could not place: the whole amount above, each
+        // node whose share rounds to nothing, and each staker share too small
+        // to be worth opening a row for. Each was previously dropped in
+        // silence.
+        uint64_t unplaced = total_amount;
 
         staker_nodes_table staker_nodes(get_self(), get_self().value);
         auto node_idx = staker_nodes.get_index<"bynode"_n>();
@@ -2819,7 +2910,7 @@ private:
         for(auto node_itr = aggregates.begin(); node_itr != aggregates.end(); ++node_itr) {
             // Calculate this node's share of total rewards (use 128-bit to prevent overflow)
             uint64_t node_share = (static_cast<uint128_t>(total_amount) * node_itr->total.amount) / total_staked;
-            if(node_share == 0) continue;
+            if(node_share == 0) continue;   // stays in `unplaced`
 
             uint64_t node_total = node_itr->total.amount;
 
@@ -2841,8 +2932,10 @@ private:
                     if (pending_itr == pending_by_node.end()
                         && staker_share < MIN_PENDING_REWARD) {
                         ++staker_itr;
-                        continue;
+                        continue;   // stays in `unplaced`
                     }
+
+                    unplaced -= staker_share;
 
                     if (pending_itr == pending_by_node.end()) {
                         // New pending reward
@@ -2865,6 +2958,8 @@ private:
                 ++staker_itr;
             }
         }
+
+        return unplaced;
     }
 
     /**

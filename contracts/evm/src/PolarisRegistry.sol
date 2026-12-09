@@ -94,6 +94,8 @@ contract PolarisRegistry {
     /// @dev max_vote_weight: Respect is capped so one high-Respect account
     ///      cannot carry a vote alone.
     uint64 public constant MAX_VOTE_WEIGHT = 100;
+    /// @dev rejected_voters_pct. The remainder goes to stakers.
+    uint256 public constant REJECTED_VOTERS_BP = 5000;
     /// @dev Content event types mint; 40-42 (vote, like, comment) do not.
     uint8 public constant MIN_CONTENT_TYPE = 20;
     uint8 public constant MAX_CONTENT_TYPE = 39;
@@ -105,6 +107,37 @@ contract PolarisRegistry {
     mapping(address => uint64) public respect;
     mapping(bytes32 => uint256) public stakeOnNode;
     mapping(bytes32 => mapping(address => uint256)) public stakeBy;
+
+    /// @dev Everything staked, across every node. The denominator below.
+    uint256 public totalStaked;
+    /// @dev Each account's total stake, across every node.
+    mapping(address => uint256) public stakedBy;
+
+    /**
+     * @dev Rewards owed per unit staked, accumulated, scaled by 1e18.
+     *
+     * The original walks every node and every staker on it and writes a
+     * pending_reward row for each. That is the same unbounded loop `finalize`
+     * could not keep, for the same reason — so stakers accrue against this
+     * accumulator and settle when they touch their stake or claim.
+     */
+    uint256 public rewardPerStake;
+    /// @dev Where each account last settled against `rewardPerStake`.
+    mapping(address => uint256) public stakerCheckpoint;
+    /// @dev Settled, unwithdrawn staker rewards.
+    mapping(address => uint256) public stakerOwed;
+
+    /**
+     * @dev Escrow that was distributed to nobody, and now belongs to the
+     *      contract to spend.
+     *
+     * The tokens never move — `put` mints escrow to this contract and this
+     * counts the part of that balance no account can claim. Before it
+     * existed those tokens were still here, just indistinguishable from
+     * active escrow and from what stakers are owed, so the balance could not
+     * be decomposed. That is the leak: not lost tokens, unaccountable ones.
+     */
+    uint256 public treasury;
 
     /// @dev `g.x`: how many content submissions have been accepted so far.
     ///      Starts at 1, as `init` does, because ln(0) is undefined.
@@ -282,12 +315,40 @@ contract PolarisRegistry {
         uint256 escrowed = a.escrowed;
         if (escrowed > 0) {
             uint32 winners = accepted ? a.upVoters : a.downVoters;
-            uint256 votersShare = accepted
-                ? escrowed - (escrowed * APPROVED_AUTHOR_BP) / 10000
-                : escrowed;
-            // An accepted submission with no winning voters cannot happen
-            // past quorum, but a rejected one with no down-voters can.
-            a.rewardPerWinningVoter = winners == 0 ? 0 : uint128(votersShare / winners);
+            uint256 votersShare;
+            uint256 stakersShare;
+
+            if (accepted) {
+                votersShare = escrowed - (escrowed * APPROVED_AUTHOR_BP) / 10000;
+            } else {
+                votersShare = (escrowed * REJECTED_VOTERS_BP) / 10000;
+                stakersShare = escrowed - votersShare;
+            }
+
+            // Neither case can have zero winners now: accepted needs 90% of
+            // the weight up, and rejected needs more than 10% down, so each
+            // has at least one. Kept as a guard rather than an assumption,
+            // because the arithmetic that makes it true lives elsewhere.
+            uint256 perWinner = winners == 0 ? 0 : votersShare / winners;
+            a.rewardPerWinningVoter = uint128(perWinner);
+
+            // Everything with no recipient. The rounding dust below the
+            // per-winner share, and the stakers' half when nobody is staked
+            // — which is the case that used to leave tokens in this contract
+            // with nothing recording that it had them.
+            uint256 unclaimed = votersShare - (perWinner * winners);
+
+            if (stakersShare > 0) {
+                if (totalStaked == 0) {
+                    unclaimed += stakersShare;
+                } else {
+                    uint256 perStake = (stakersShare * 1e18) / totalStaked;
+                    rewardPerStake += perStake;
+                    unclaimed += stakersShare - ((perStake * totalStaked) / 1e18);
+                }
+            }
+
+            if (unclaimed > 0) treasury += unclaimed;
         }
 
         a.accepted = accepted;
@@ -312,6 +373,15 @@ contract PolarisRegistry {
             a.authorClaimed = true;
         }
 
+        // One cold read for the common case: a voter who never staked.
+        if (stakedBy[msg.sender] > 0) {
+            _settleStaker(msg.sender);
+            if (stakerOwed[msg.sender] > 0) {
+                owed += stakerOwed[msg.sender];
+                stakerOwed[msg.sender] = 0;
+            }
+        }
+
         Vote storage v = votes[hash][msg.sender];
         if (!v.claimed && v.val != 0) {
             bool won = a.accepted ? v.val == 1 : v.val == -1;
@@ -326,9 +396,56 @@ contract PolarisRegistry {
 
     /// @notice `stake` — buys a share of the lottery's attention for a node.
     function stake(bytes32 node, uint256 amount) external {
+        // Settle first, at the old stake. Adding to a position before
+        // settling it would pay the new stake for rewards it was not present
+        // for.
+        _settleStaker(msg.sender);
+
         stakeOnNode[node] += amount;
         stakeBy[node][msg.sender] += amount;
+        stakedBy[msg.sender] += amount;
+        totalStaked += amount;
+
+        // Explicit, because _settleStaker leaves without setting it for an
+        // account that had no stake. Omit this and a first-time staker would
+        // start from a checkpoint of zero and claim the whole accumulator —
+        // every reward paid out before they arrived.
+        stakerCheckpoint[msg.sender] = rewardPerStake;
+
         emit Staked(node, msg.sender, amount);
+    }
+
+    /**
+     * @dev Move an account's accrual into `stakerOwed` and re-checkpoint.
+     *
+     * Returns at once for an account with no stake, which is most of them —
+     * a voter who never staked cannot have accrued anything, and reading the
+     * accumulator to tell them so cost three cold SLOADs and a write on
+     * every claim. `stake` sets their checkpoint when they first stake, so
+     * leaving without touching it here is safe.
+     */
+    function _settleStaker(address who) internal {
+        uint256 staked = stakedBy[who];
+        if (staked == 0) return;
+
+        uint256 acc = rewardPerStake;
+        uint256 since = acc - stakerCheckpoint[who];
+        if (since > 0) stakerOwed[who] += (staked * since) / 1e18;
+        stakerCheckpoint[who] = acc;
+    }
+
+    /**
+     * @notice Spend escrow that was distributed to nobody.
+     *
+     * The counter without this would be an audit of a dead end rather than a
+     * fix for one. Bounded by `treasury` so it can never reach active escrow
+     * — tokens owed to submissions that have not finalized — which is what
+     * keeps the balance decomposable.
+     */
+    function spendTreasury(uint256 amount) external returns (uint256) {
+        require(amount > 0 && amount <= treasury, "exceeds unclaimed treasury");
+        treasury -= amount;
+        return amount;
     }
 
     /// @notice The Fractally oracle's write. Permissionless here; gated in a

@@ -54,6 +54,13 @@ record('vote (change existing)', await vote(c.accounts[2], targetSeed, -1));
 
 for (let i = 3; i < 23; i++) await vote(c.accounts[i], targetSeed, 1);
 
+// A finalize that is not measured, purely to warm the treasury slot. Without
+// it the first measured finalize pays a cold SSTORE the second does not, and
+// the turnout comparison below reads as a 19,000-gas difference that has
+// nothing to do with turnout.
+for (let i = 40; i < 43; i++) await vote(c.accounts[i], 'r3', -1);
+await c.must(AUTHOR, encode('finalize(bytes32)', hash('r3')), { at: AFTER });
+
 // Past the window. The original walks every voter here and pushes a transfer
 // to each; this is O(1), so the figure should not move with turnout — which
 // the control below checks rather than asserts.
